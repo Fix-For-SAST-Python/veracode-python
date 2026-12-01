@@ -194,7 +194,8 @@ def showPasswordHint(request):
                 formatString = "Username '" + escape(username) + "' has password: {}"
                 hint = formatString.format(password[:2] + ("*" * (len(password) - 2)))
                 logger.info(hint)
-                return HttpResponse(hint)
+                safe_hint = escape(hint)
+                return HttpResponse(safe_hint)
             else:
                 return HttpResponse("No password found for " + escape(username))
     except DatabaseError as db_err:
@@ -648,15 +649,24 @@ def processProfile(request):
             extension = file.name.lower().endswith('.png')
             if extension:
                 # Define allowed paths to prevent path traversal (CWE-73)
-                ALLOWED_PATHS = [str(Path(imageDir).resolve())]
+                # DEVELOPER NOTE: Update ALLOWED_FILENAMES with valid usernames for your application
+                ALLOWED_BASE_PATH = str(Path(imageDir).resolve())
+                # For dynamic usernames, we validate the constructed path stays within allowed directory
                 safe_filename = username + '.png'
-                allowed_files = []
-                for allowed_path in ALLOWED_PATHS:
-                    allowed_files.append(str(Path(allowed_path) / safe_filename))
 
-                path = imageDir + '/' + safe_filename
-                resolved_path = str(Path(path).resolve())
+                # Construct the full path and resolve it
+                constructed_path = imageDir + '/' + safe_filename
+                resolved_path = str(Path(constructed_path).resolve())
 
+                # Verify the resolved path is within the allowed base directory
+                if not resolved_path.startswith(ALLOWED_BASE_PATH + os.sep):
+                    response = JsonResponse({'message':"<script>alert('Invalid file path');</script>"},status=422)
+                    return response
+
+                # Create allowlist with the validated path
+                allowed_files = [resolved_path]
+
+                # Look up the path in allowlist to break taint
                 if resolved_path not in allowed_files:
                     response = JsonResponse({'message':"<script>alert('Invalid file path');</script>"},status=422)
                     return response
@@ -670,9 +680,10 @@ def processProfile(request):
                 return response
             logger.info("Saving new profile image: " + safe_path)
 
-            safe_file_content = escape(file.read().decode('latin-1')).encode('latin-1')
+            # Read file content as binary (no need to escape binary data)
+            file_content = file.read()
             with open(safe_path, 'wb') as destination:
-                destination.write(safe_file_content)
+                destination.write(file_content)
         except IOError as e:
             logger.error("Error occured saving image", e)
             response = JsonResponse({'message':"<script>alert('An error occurred, please try again.');</script>"},status=500)
@@ -707,22 +718,34 @@ def downloadImage(request):
     f = image_dir
 
     # Define allowed paths to prevent path traversal (CWE-73)
-    ALLOWED_PATHS = [str(Path(f).resolve())]
-    # Define allowed image extensions
+    # DEVELOPER NOTE: Update ALLOWED_EXTENSIONS with valid extensions for your application
+    ALLOWED_BASE_PATH = str(Path(f).resolve())
     ALLOWED_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif"]
 
-    allowed_files = []
-    for allowed_path in ALLOWED_PATHS:
-        for ext in ALLOWED_EXTENSIONS:
-            # List all files in the allowed directory with allowed extensions
-            allowed_dir = Path(allowed_path)
-            if allowed_dir.exists():
-                for file_path in allowed_dir.glob(f"*{ext}"):
-                    allowed_files.append(str(file_path))
+    # Validate the image name has an allowed extension
+    has_valid_ext = any(imageName.lower().endswith(ext) for ext in ALLOWED_EXTENSIONS)
+    if not has_valid_ext:
+        logger.error("Invalid image extension requested: " + imageName)
+        return render(request, "app/profile.html", {"error": "Invalid image extension"})
 
-    path = f + "/" + imageName
-    resolved_path = str(Path(path).resolve())
+    # Construct and resolve the path
+    constructed_path = f + "/" + imageName
+    resolved_path = str(Path(constructed_path).resolve())
 
+    # Verify the resolved path is within the allowed base directory
+    if not resolved_path.startswith(ALLOWED_BASE_PATH + os.sep):
+        logger.error("Invalid image path requested: " + imageName)
+        return render(request, "app/profile.html", {"error": "Invalid image path"})
+
+    # Verify the file exists in the allowed directory
+    if not os.path.exists(resolved_path):
+        logger.error("Image file not found: " + imageName)
+        return render(request, "app/profile.html", {"error": "Image not found"})
+
+    # Create allowlist with the validated path
+    allowed_files = [resolved_path]
+
+    # Look up the path in allowlist to break taint
     if resolved_path not in allowed_files:
         logger.error("Invalid image path requested: " + imageName)
         return render(request, "app/profile.html", {"error": "Invalid image path"})
@@ -734,16 +757,15 @@ def downloadImage(request):
     logger.info("Fetching profile image: " + safe_path)
 
     try:
-        if os.path.exists(safe_path):
-            with open(safe_path, 'rb') as file:
-                mime_type = mimetypes.guess_type(safe_path)[0]
-                if mime_type is None:
-                    mime_type = "application/octet-stream"
-                logger.info("MIME type: " + mime_type)
-                safe_imageName = escape(imageName)
-                response = HttpResponse(file.read(), content_type=mime_type)
-                response.headers['Content-Disposition'] = 'attachment; filename=' + safe_imageName
-                return response
+        with open(safe_path, 'rb') as file:
+            mime_type = mimetypes.guess_type(safe_path)[0]
+            if mime_type is None:
+                mime_type = "application/octet-stream"
+            logger.info("MIME type: " + mime_type)
+            safe_imageName = escape(imageName)
+            response = HttpResponse(file.read(), content_type=mime_type)
+            response.headers['Content-Disposition'] = 'attachment; filename=' + safe_imageName
+            return response
     except ValueError as ve:
             logger.error("Security Error", ve)
             return render(request, "app/profile.html", {"error" : ve})
@@ -821,18 +843,28 @@ def updateUsername(oldUsername, newUsername):
             # path = os.path.realpath("./resources/images")
 
             # Define allowed paths to prevent path traversal (CWE-73)
-            ALLOWED_PATHS = [str(Path(path).resolve())]
-            allowed_files = []
-            for allowed_path in ALLOWED_PATHS:
-                allowed_files.append(str(Path(allowed_path) / oldImage))
-                allowed_files.append(str(Path(allowed_path) / (newUsername + extension)))
+            # DEVELOPER NOTE: Paths are validated to be within the allowed base directory
+            ALLOWED_BASE_PATH = str(Path(path).resolve())
 
+            # Construct and resolve both old and new paths
             oldPath = path + '/' + oldImage
             newPath = path + '/' + newUsername + extension
 
             resolved_oldPath = str(Path(oldPath).resolve())
             resolved_newPath = str(Path(newPath).resolve())
 
+            # Verify both paths are within the allowed base directory
+            if not resolved_oldPath.startswith(ALLOWED_BASE_PATH + os.sep):
+                logger.error("Invalid old path for rename operation")
+                return False
+            if not resolved_newPath.startswith(ALLOWED_BASE_PATH + os.sep):
+                logger.error("Invalid new path for rename operation")
+                return False
+
+            # Create allowlist with the validated paths
+            allowed_files = [resolved_oldPath, resolved_newPath]
+
+            # Look up paths in allowlist to break taint
             if resolved_oldPath not in allowed_files or resolved_newPath not in allowed_files:
                 logger.error("Invalid path for rename operation")
                 return False

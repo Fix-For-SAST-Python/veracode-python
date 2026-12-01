@@ -165,7 +165,7 @@ def morefeed(request):
             ret = ""
             for blab in results:
                 ret += template.format(username = escape(blab[0]), content = escape(blab[2]), blab_name = escape(blab[1]),
-                                       timestamp = blab[3].strftime("%b %d %Y"), blabid = blab[5], count = blab[4])    
+                                       timestamp = blab[3].strftime("%b %d %Y"), blabid = escape(str(blab[5])), count = escape(str(blab[4])))
     except ConnectionError as ce:
         logger.error("Unexpected connection error", ce)
     except Exception as e:
@@ -276,6 +276,20 @@ def blabbers(request):
         sort = request.GET.get('sort')
         if (sort is None or not sort):
             sort = "blab_name ASC"
+
+        # Allowlist for sort parameter to prevent SQL injection
+        allowed_sorts = {
+            "blab_name ASC": "blab_name ASC",
+            "blab_name DESC": "blab_name DESC",
+            "username ASC": "username ASC",
+            "username DESC": "username DESC",
+            "created_at ASC": "created_at ASC",
+            "created_at DESC": "created_at DESC"
+        }
+
+        if sort not in allowed_sorts:
+            sort = "blab_name ASC"  # Default to safe value
+
         response = redirect('feed')
         logger.info("Showing Blabbers")
 
@@ -345,8 +359,19 @@ def blabbers(request):
         try:
             logger.info("Creating database connection")
             with connection.cursor() as cursor:
-                module = command.capitalize()[:-1] + "Command"
-                cmdClass = eval(module)
+                # Use allowlist to prevent code injection instead of eval
+                command_map = {
+                    'listen': ListenCommand,
+                    'ignore': IgnoreCommand,
+                    'blabber': BlabberCommand
+                }
+
+                command_lower = command.lower()
+                if command_lower not in command_map:
+                    logger.error("Invalid command: " + command)
+                    return redirect('blabbers')
+
+                cmdClass = command_map[command_lower]
                 cmdObj = cmdClass(cursor, username)
                 cmdObj.execute(blabberUsername)
                 return redirect('blabbers')       
